@@ -18,7 +18,6 @@ on:
 permissions:
   contents: read
 
-# একসাথে দুটো জব নয় — দ্বিতীয়টা queue হবে
 concurrency:
   group: win-session
   cancel-in-progress: false
@@ -37,7 +36,6 @@ jobs:
         with:
           fetch-depth: 1
 
-      # ---------- আসল CI-র মতো কিছু কাজ ----------
       - name: Prepare build tree
         shell: powershell
         run: |
@@ -54,24 +52,25 @@ jobs:
           path: out/
           retention-days: 1
 
-      # ---------- অ্যাক্সেস কনফিগ ----------
       - name: Configure account
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
-            throw "GitHub Secret 'ps' (RDP_PASS) সেট করা নেই বা খালি আছে!"
+            throw "GitHub Secret 'ps' (RDP_PASS) is missing or empty!"
           }
 
-          net user runneradmin "$env:RDP_PASS"
-          net user installer /delete 2>$null
-          wmic useraccount where name='runneradmin' set PasswordExpires=false | Out-Null
+          $secPass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          Set-LocalUser -Name 'runneradmin' -Password $secPass -PasswordNeverExpires $true
+
+          if (Get-LocalUser -Name 'installer' -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name 'installer'
+          }
 
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name SecurityLayer -Value 2
 
-          # 3389 শুধু tailnet থেকে (100.64.0.0/10) — বাইরে থেকে port scan-এ কিছু দেখাবে না
           Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
           New-NetFirewallRule -DisplayName 'RDP-Tailnet-Only' -Direction Inbound -Protocol TCP `
             -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow -Profile Any | Out-Null
@@ -82,13 +81,12 @@ jobs:
           Start-Sleep 2
           (Get-Service TermService).Status
 
-      # ---------- Tailscale ----------
       - name: Join tailnet
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
-            throw "GitHub Secret 'TS_AUTHKEY' সেট করা নেই বা খালি আছে!"
+            throw "GitHub Secret 'TS_AUTHKEY' is missing or empty!"
           }
 
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
@@ -104,13 +102,12 @@ jobs:
           }
 
           if (-not (Test-Path $ts)) {
-            throw "Tailscale ইনস্টল করা যায়নি ($ts পাওয়া যায়নি)।"
+            throw "Tailscale installation failed ($ts not found)."
           }
 
           Start-Service Tailscale -ErrorAction SilentlyContinue
           Start-Sleep 5
 
-          # Ephemeral করার জন্য Tailscale ড্যাশবোর্ড থেকে Ephemeral Auth Key ব্যবহার করুন
           & $ts up --authkey=$env:TS_AUTHKEY --hostname="gh-$env:GITHUB_RUN_ID" `
                    --accept-dns=false --unattended --reset
           Start-Sleep 5
@@ -138,7 +135,6 @@ jobs:
           Write-Host "=================================================="
           "### RDP ready -> ``$ip`` : 3389 (user: runneradmin)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
 
-      # ---------- সেশন ধরে রাখা, তারপর পরিষ্কারভাবে শেষ ----------
       - name: Hold session
         shell: powershell
         run: |
@@ -166,6 +162,4 @@ jobs:
           if (Test-Path $ts) {
             & $ts logout
             Start-Sleep 3
-          } else {
-            Write-Host "Tailscale ইনস্টল করা ছিল না, logout স্কিপ করা হলো।"
           }
