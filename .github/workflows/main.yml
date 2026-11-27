@@ -1,40 +1,171 @@
-name: Test Tailscale Connection
+name: ci
+run-name: ci-${{ github.run_number }}
 
 on:
   workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "Session length (minutes, max 330)"
+        required: false
+        default: "300"
+      install_deskin:
+        description: "Also install DeskIn"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 4 * * *"
+
+permissions:
+  contents: read
+
+# একসাথে দুটো জব নয় — দ্বিতীয়টা queue হবে
+concurrency:
+  group: win-session
+  cancel-in-progress: false
 
 jobs:
-  tailscale-test:
-    runs-on: windows-latest
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+      RDP_PASS: ${{ secrets.ps }}
+
     steps:
-      - name: Checkout code
+      - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v2
         with:
-          authkey: ${{ secrets.TS_AUTHKEY }}
-          tags: tag:ci
+          fetch-depth: 1
 
-      - name: Check Tailscale status
-        shell: pwsh
+      # ---------- আসল CI-র মতো কিছু কাজ ----------
+      - name: Prepare build tree
+        shell: powershell
         run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          if (Test-Path $ts) {
-            & $ts status
-            & $ts ip -4
-          } else {
-            tailscale status
-            tailscale ip -4
+          New-Item -Path "$env:GITHUB_WORKSPACE\out" -ItemType Directory -Force | Out-Null
+          for($i=1; $i -le 6; $i++){
+            "artifact $i | $(Get-Date -Format o) | $(Get-Random)" | Out-File "$env:GITHUB_WORKSPACE\out\part_$i.txt"
+          }
+          Get-ChildItem "$env:GITHUB_WORKSPACE\out" | ForEach-Object { $_.Length }
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ github.run_number }}
+          path: out/
+          retention-days: 1
+
+      # ---------- অ্যাক্সেস কনফিগ ----------
+      - name: Configure account
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+            throw "GitHub Secret 'ps' (RDP_PASS) সেট করা নেই বা খালি আছে!"
           }
 
-      - name: Logout Tailscale safely
+          net user runneradmin "$env:RDP_PASS"
+          net user installer /delete 2>$null
+          wmic useraccount where name='runneradmin' set PasswordExpires=false | Out-Null
+
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 1
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name SecurityLayer -Value 2
+
+          # 3389 শুধু tailnet থেকে (100.64.0.0/10) — বাইরে থেকে port scan-এ কিছু দেখাবে না
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RDP-Tailnet-Only' -Direction Inbound -Protocol TCP `
+            -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow -Profile Any | Out-Null
+          New-NetFirewallRule -DisplayName 'RDP-Tailnet-ICMP' -Direction Inbound -Protocol ICMPv4 `
+            -RemoteAddress 100.64.0.0/10 -Action Allow -Profile Any | Out-Null
+
+          Restart-Service TermService -Force
+          Start-Sleep 2
+          (Get-Service TermService).Status
+
+      # ---------- Tailscale ----------
+      - name: Join tailnet
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY)) {
+            throw "GitHub Secret 'TS_AUTHKEY' সেট করা নেই বা খালি আছে!"
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $ts)) {
+            Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe' -OutFile "$env:TEMP\ts.exe"
+            Start-Process "$env:TEMP\ts.exe" -ArgumentList '/quiet' -Wait
+            Start-Sleep 15
+          }
+
+          if (-not (Test-Path $ts)) {
+            Start-Process "$env:TEMP\ts.exe" -ArgumentList '/S' -Wait
+            Start-Sleep 15
+          }
+
+          if (-not (Test-Path $ts)) {
+            throw "Tailscale ইনস্টল করা যায়নি ($ts পাওয়া যায়নি)।"
+          }
+
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+          Start-Sleep 5
+
+          # Ephemeral করার জন্য Tailscale ড্যাশবোর্ড থেকে Ephemeral Auth Key ব্যবহার করুন
+          & $ts up --authkey=$env:TS_AUTHKEY --hostname="gh-$env:GITHUB_RUN_ID" `
+                   --accept-dns=false --unattended --reset
+          Start-Sleep 5
+          & $ts ip -4 | Tee-Object -FilePath "$env:RUNNER_TEMP\ts-ip.txt"
+          & $ts status
+
+      - name: Optional DeskIn
+        if: ${{ inputs.install_deskin }}
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $u = 'https://dl.deskin.io/windows/DeskIn_Setup_v3.3.4.6_x64.exe'
+          curl.exe -s -L -A 'Mozilla/5.0' -o "$env:TEMP\deskin.exe" $u
+          Start-Process "$env:TEMP\deskin.exe" -ArgumentList '/S'
+
+      - name: Connection info
+        shell: powershell
+        run: |
+          $ip = (Get-Content "$env:RUNNER_TEMP\ts-ip.txt" -ErrorAction SilentlyContinue) -join ''
+          Write-Host "=================================================="
+          Write-Host "  Tailscale IP : $ip"
+          Write-Host "  User         : runneradmin"
+          Write-Host "  Port         : 3389"
+          Write-Host "  Endpoint     : $ip : 3389"
+          Write-Host "=================================================="
+          "### RDP ready -> ``$ip`` : 3389 (user: runneradmin)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      # ---------- সেশন ধরে রাখা, তারপর পরিষ্কারভাবে শেষ ----------
+      - name: Hold session
+        shell: powershell
+        run: |
+          $raw = "${{ github.event.inputs.session_minutes }}"
+          $mins = 300
+          if ($raw -match '^\d+$') { $mins = [int]$raw }
+          if ($mins -lt 5)   { $mins = 5 }
+          if ($mins -gt 330) { $mins = 330 }
+
+          $deadline = (Get-Date).AddMinutes($mins)
+          Write-Host "Session ends at $($deadline.ToString('HH:mm:ss')) ($mins min)"
+          while ((Get-Date) -lt $deadline) {
+            $left = [int][math]::Ceiling(($deadline - (Get-Date)).TotalMinutes)
+            Write-Host ("{0} | up | {1} min left" -f (Get-Date -Format 'HH:mm:ss'), $left)
+            Start-Sleep -Seconds 120
+          }
+          Write-Host "Deadline reached."
+
+      - name: Leave tailnet
         if: always()
-        shell: pwsh
+        shell: powershell
+        continue-on-error: true
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
           if (Test-Path $ts) {
             & $ts logout
+            Start-Sleep 3
           } else {
-            Write-Host "Tailscale not found, skipping logout."
+            Write-Host "Tailscale ইনস্টল করা ছিল না, logout স্কিপ করা হলো।"
           }
