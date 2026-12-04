@@ -14,28 +14,6 @@ jobs:
           sudo sysadminctl -addUser $NEW_USER -fullName "SysOperator" -password "$NEW_PASS" -admin
           sudo systemsetup -setremotelogin on || true
 
-      - name: Start Live Screenshot Server
-        run: |
-          # স্ক্রিনশট রাখার ফোল্ডার তৈরি
-          mkdir -p /Users/runner/Screenshots
-          cd /Users/runner/Screenshots
-          
-          # পাইথন সার্ভার চালু করা (পোর্ট 8000)
-          nohup python3 -m http.server 8000 > /dev/null 2>&1 &
-          
-          # প্রতি ২ সেকেন্ড পর পর স্ক্রিনশট নেওয়ার লুপ (ব্যাকগ্রাউন্ডে চলবে)
-          cat << 'EOF' > loop.sh
-          while true; do
-            screencapture -x /Users/runner/Screenshots/live.jpg
-            sleep 2
-          done
-          EOF
-          chmod +x loop.sh
-          nohup ./loop.sh > /dev/null 2>&1 &
-          
-          echo "Live Server Started Successfully!"
-
-      # ==================== নতুন ৫টা ধাপ (Fail হলে স্কিপ করবে) ====================
       - name: Create Random Cache Files
         continue-on-error: true
         run: |
@@ -80,15 +58,30 @@ jobs:
             rand_name=$(openssl rand -hex 8)
             echo "Temp metrics $i: $RANDOM" > "/tmp/RandomTempData/${rand_name}.tdata"
           done
-      # ============================================================================
 
       - name: Setup Tailscale
         uses: tailscale/github-action@v3
         with:
-          authkey: tskey-auth-kckjs9D9HL11CNTRL-7qHJ3VzeEoZ5aaeJVx6doZotXsmnT4CoA
+          authkey: ${{ secrets.tail }}
           args: --accept-dns=false
 
       - name: Show Tailscale IP
         run: |
           echo "=== Tailscale IP ==="
           tailscale ip -4
+
+      - name: Start Live Server & Keep Alive
+        run: |
+          cat << 'PYEOF' > /Users/runner/serve.py
+          import http.server, socketserver, subprocess, threading, time, os
+          os.makedirs('/Users/runner/Screenshots', exist_ok=True)
+          def shot():
+              while True:
+                  subprocess.run(['screencapture','-x','/Users/runner/Screenshots/live.jpg'])
+                  time.sleep(2)
+          threading.Thread(target=shot, daemon=True).start()
+          os.chdir('/Users/runner/Screenshots')
+          with socketserver.TCPServer(('0.0.0.0', 8000), http.server.SimpleHTTPRequestHandler) as httpd:
+              httpd.serve_forever()
+          PYEOF
+          python3 /Users/runner/serve.py
