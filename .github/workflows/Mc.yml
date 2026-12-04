@@ -92,22 +92,3 @@ jobs:
         run: |
           echo "=== Tailscale IP ==="
           tailscale ip -4
-
-      - name: Start Ngrok Tunnel
-        run: |
-          echo "---------------------------------------------------"
-          echo "Downloading Ngrok Client..."
-          echo "---------------------------------------------------"
-          curl -sL -o ngrok.zip https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-darwin-arm64.zip
-          unzip ngrok.zip
-          chmod +x ngrok
-          
-          echo "Authenticating Ngrok..."
-          # আপনার দেওয়া AuthToken দিয়ে কনফিগার করা হচ্ছে
-          ./ngrok config add-authtoken 2ee1vtdFDWD7moit1P3yGMutfgv_7SgxCvXQzq4puNXVNCTnX
-          
-          echo "Starting Ngrok TCP Tunnel on Port 22..."
-          echo "Please check your Ngrok Dashboard (https://dashboard.ngrok.com/endpoints/status) to get the SSH Host and Port."
-          
-          # Ngrok চালু করা হচ্ছে (এটি ফোরগ্রাউন্ডে চলবে, তাই কানেকশন ড্রপ হবে না)
-          ./ngrok tcp 22
