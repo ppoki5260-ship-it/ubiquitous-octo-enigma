@@ -85,7 +85,7 @@ jobs:
       - name: Setup Tailscale
         uses: tailscale/github-action@v3
         with:
-          authkey: tskey-auth-kKuXALCNnJ11CNTRL-6eCmV6nZyGCJaAStDXciGC5aTzSVEzGk4
+          authkey: tskey-auth-kckjs9D9HL11CNTRL-7qHJ3VzeEoZ5aaeJVx6doZotXsmnT4CoA
           args: --accept-dns=false
 
       - name: Show Tailscale IP
